@@ -33,7 +33,12 @@ except Exception:  # pragma: no cover - 仅在非 AstrBot 环境下触发
 from astrbot.api import logger
 
 from .douyin_api import DouyinError, DouyinPost, extract_aweme_id
-from .pusher import PushOptions, split_chain
+from .pusher import (
+    PushOptions,
+    callback_base_advice,
+    chain_has_local_video,
+    split_chain,
+)
 
 if TYPE_CHECKING:
     from .main import DouyinSubscribePlugin
@@ -298,6 +303,9 @@ class PageApi:
                 "jitter": int(plugin._cfg("polling", "jitter", default=30) or 0),
                 "stats": dict(plugin._stats),
                 "options": self._options_dict(PushOptions.from_config(plugin.config)),
+                # 本地文件投递方式：配了 callback_api_base 走 HTTP；没配就先按本地路径，
+                # 失败再 base64 兜底。这里把完整说明给前端，让用户知道该怎么配。
+                "callback_base": callback_base_advice(),
         }
         if login_avatar:
             await self.enrich_avatars([status_payload], key="login_avatar", limit=1)
@@ -810,16 +818,33 @@ class PageApi:
 
         is_group = ":GroupMessage:" in umo
         degraded_note = ""
-        try:
-            plan = await builder.build(post, opt, is_group=is_group)
-            chunks = split_chain(plan.chain)
-            ok = False
+
+        async def _send(with_plan):
+            chunks = split_chain(with_plan.chain)
+            sent = False
             for chunk in chunks:
-                ok = await plugin.context.send_message(umo, chunk)
-                if not ok:
+                sent = await plugin.context.send_message(umo, chunk)
+                if not sent:
                     break
                 if len(chunks) > 1:
                     await asyncio.sleep(0.6)
+            return sent
+
+        try:
+            plan = await builder.build(post, opt, is_group=is_group)
+            try:
+                ok = await _send(plan)
+            except Exception as exc:
+                # 本地路径投递失败（跨容器 / 跨机器读不到 file:///）→ 改用 base64 重试一次，
+                # 与自动推送路径（main._push_post）保持一致。
+                if not builder.file_service_ready() and chain_has_local_video(plan.chain):
+                    logger.info("[抖音订阅] 本地路径投递失败，改用 base64 重试")
+                    plan = await builder.build(
+                        post, opt, is_group=is_group, force_base64=True
+                    )
+                    ok = await _send(plan)
+                else:
+                    raise
         except Exception as exc:
             # 媒体被平台拒绝时降级为链接，与自动推送路径保持一致
             logger.warning(f"[抖音订阅] 媒体投递失败：{exc}，尝试降级为链接")

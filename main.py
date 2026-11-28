@@ -34,7 +34,7 @@ from .douyin_api import (
     DouyinPost,
     RiskControlError,
 )
-from .pusher import PushBuilder, PushOptions, split_chain
+from .pusher import PushBuilder, PushOptions, split_chain, callback_base_advice, chain_has_local_video
 from .store import SubscriptionStore
 
 PLUGIN_NAME = "astrbot_plugin_douyin_subscribe"
@@ -122,6 +122,14 @@ class DouyinSubscribePlugin(Star):
         )
         if not self._cookie():
             logger.warning("[抖音订阅] 尚未配置 Cookie，轮询不会产生任何结果")
+        # 本地文件投递的说明：没配 callback_api_base 时打印一份覆盖各种部署形态的
+        # 说明，并在 WebUI 里也展示（见 webapi 的 status 接口）。
+        try:
+            advice = callback_base_advice()
+            if not advice["configured"]:
+                logger.info("[抖音订阅] " + advice["text"].replace("**", ""))
+        except Exception as exc:
+            logger.debug(f"[抖音订阅] 生成 callback_api_base 建议失败：{exc}")
         # 保存配置会热重载插件，借这个时机检测「轮询/订阅」有没有被改过
         self.apply_timing_change()
 
@@ -545,6 +553,25 @@ class DouyinSubscribePlugin(Star):
                     plan = plan2
                 else:
                     logger.warning(f"[抖音订阅] 无法改为下载投递：{umo}")
+
+            # 本地路径投递失败（跨容器 / 跨机器读不到 file:///）→ 改用 base64 重发一次。
+            # 这是「没配 callback_api_base 也能用」的兜底：base64 不依赖任何网络可达性。
+            if (
+                not delivered
+                and not self._builder.file_service_ready()
+                and chain_has_local_video(plan.chain)
+            ):
+                logger.info(f"[抖音订阅] 本地路径投递失败（{err}），改用 base64 重试：{umo}")
+                try:
+                    b64_plan = await self._builder.build(
+                        post, opt, is_group=is_group, force_base64=True
+                    )
+                except Exception as exc:
+                    b64_plan = None
+                    logger.warning(f"[抖音订阅] base64 重试组装失败：{exc}")
+                if b64_plan is not None:
+                    delivered, err = await self._send_plan(umo, b64_plan)
+                    plan = b64_plan
 
             # 仍然失败 → 退化为「文本 + 链接 + 封面」
             if not delivered:

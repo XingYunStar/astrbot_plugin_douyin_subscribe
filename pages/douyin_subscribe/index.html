@@ -200,6 +200,7 @@
     <button class="ghost sm" id="btnCheck" style="margin-left:auto">立即检查一次</button></h2>
   <div class="grid" id="statGrid"></div>
   <div class="note" id="statusNote"></div>
+  <div class="warnbox hide" id="callbackNote" style="white-space:pre-wrap"></div>
 </div>
 
 <!-- ============ 搜索并订阅 ============ -->
@@ -1048,6 +1049,16 @@
         ["错误次数", (d.stats && d.stats.errors) || 0],
       ].map(([k, v]) => `<div class="stat"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join("");
       hydrate($("statGrid"));
+      // 本地文件投递说明：没配 callback_api_base 时给出覆盖各种部署形态的建议
+      const cba = d.callback_base || {};
+      const cbNote = $("callbackNote");
+      if (cbNote) {
+        if (cba.configured) { cbNote.classList.add("hide"); }
+        else {
+          cbNote.classList.remove("hide");
+          cbNote.textContent = cba.text || "";
+        }
+      }
       $("statusNote").textContent = d.cookie_ok
         ? "Cookie 有效，轮询正常。"
         : (d.cookie_message || "请在下方填写 Cookie 后保存。") + ((d.stats && d.stats.last_error) ? "　最近错误：" + d.stats.last_error : "");

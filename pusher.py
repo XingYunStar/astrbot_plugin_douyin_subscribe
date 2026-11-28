@@ -30,8 +30,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import re
 import shutil
+import socket
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -49,6 +51,12 @@ MB = 1024 * 1024
 CARD_IMAGE_MAX_SIDE = 1080
 CARD_IMAGE_QUALITY = 75
 #: 合并动图时统一到的画布尺寸与帧率
+# 内联 base64 的原始文件上限。WS 单帧默认 maxPayload 是 100MiB（ws 库默认值），
+# base64 膨胀 4/3，理论上原始文件到 ~75MiB 还能挤出最后一帧；但 Python 里还要把
+# 这个字符串再拼一次 JSON，内存峰值翻倍，所以这里留足余量取 48MiB。
+# 超过就降级（直链 / 逐段），不硬发——否则会撑爆帧上限或内存。
+LOCAL_VIDEO_INLINE_MAX = 48 * 1024 * 1024
+
 LIVE_CANVAS = (1280, 720)
 LIVE_FPS = 30
 
@@ -273,6 +281,8 @@ class PushBuilder:
         self.client = client
         self.log = logger
         self.tmp_dir = Path(tmp_dir) if tmp_dir is not None else None
+        # 本地视频是否强制内联 base64（每次 build 由 force_base64 重置）
+        self._force_base64 = False
 
     # ------------------------------------------------------------------
     # 主流程
@@ -287,6 +297,7 @@ class PushBuilder:
         force_link: bool = False,
         force_download: bool = False,
         force_plain_images: bool = False,
+        force_base64: bool = False,
     ) -> PushPlan:
         """把一条作品组装成消息链。
 
@@ -294,7 +305,10 @@ class PushBuilder:
         ``force_download=True`` 时强制先下载再投递（平台直链投递失败后的重试路径）。
         ``force_plain_images=True`` 时图文**不**走合并转发卡片、改为逐张发送——
         这是卡片发送失败（协议端不支持 ``node`` 段）时的降级路径。
+        ``force_base64=True`` 时本地视频不走本地路径、直接内联 base64——
+        这是「本地路径投递失败（跨容器/跨机器读不到文件）」时的兜底重试路径。
         """
+        self._force_base64 = bool(force_base64)
         notes: list[str] = []
         lines: list[dict[str, str]] = list(format_lines(post, opt))
         media: list[Any] = []
@@ -456,49 +470,43 @@ class PushBuilder:
 
         合并失败会自动退回逐段发送，不会因此丢掉动图。
 
-        **没有文件服务时（``callback_api_base`` 未配置）只能用直链**：本地文件
-        是插件自己下载的，平台（NapCat 等独立容器）读不到那个路径，会报
-        ``ENOENT: no such file or directory``。这种情况下合并也没意义（产物是
-        本地文件），所以直接跳过合并、按原始 CDN 直链逐段发。
+        本地视频怎么交给平台由 :meth:`_local_video` 决定：有文件服务就走 HTTP，
+        没有就内联 base64——**所以合并不依赖任何额外配置**。
         """
         clips = post.live_videos
         if not clips:
             return []
 
         cap = opt.size_limit_mb * MB if opt.size_limit_mb else 0
-        can_local = self.file_service_ready()
 
         if opt.merge_live:
-            if not can_local:
-                notes.append(
-                    "未配置 callback_api_base，合并后的视频无法交给平台，"
-                    "改为逐段直链发送（配置它之后即可合并）"
+            try:
+                merged, bgm_note = await self._merge_live_clips(
+                    clips, bgm_url=post.music_url
                 )
-            else:
-                try:
-                    merged, bgm_note = await self._merge_live_clips(
-                        clips, bgm_url=post.music_url
-                    )
-                    if merged:
-                        plan.local_paths.append(merged)
+                if merged:
+                    plan.local_paths.append(merged)
+                    seg = self._local_video(merged)
+                    if seg is not None:
                         notes.append(f"已将 {len(clips)} 段动图合并为一个视频")
                         if bgm_note:
                             notes.append(bgm_note)
-                        return [Video.fromFileSystem(merged)]
-                except Exception as exc:
-                    notes.append(f"动图合并失败（{exc}），改为逐段发送")
+                        return [seg]
+                    notes.append("合并产物过大、无法内联发送，改为逐段发送")
+            except Exception as exc:
+                notes.append(f"动图合并失败（{exc}），改为逐段发送")
 
         out: list[Any] = []
         for url in clips:
-            if can_local:
-                try:
-                    path = await self._localize(url, max_bytes=cap)
-                    plan.local_paths.append(path)
-                    out.append(Video.fromFileSystem(path))
-                    continue
-                except DouyinError as exc:
-                    notes.append(f"动图下载失败（{exc}），改发直链")
-            # 没有文件服务 → 直接把 CDN 直链交给平台去拉
+            try:
+                path = await self._localize(url, max_bytes=cap)
+                plan.local_paths.append(path)
+                seg = self._local_video(path)
+                out.append(seg if seg is not None else Video.fromURL(url))
+                continue
+            except DouyinError as exc:
+                notes.append(f"动图下载失败（{exc}），改发直链")
+            # 连下载都失败 → 把 CDN 直链交给平台去拉
             out.append(Video.fromURL(url))
         if out and not opt.merge_live:
             notes.append(f"本条为动态图文，附带 {len(out)} 段动图（逐段发送）")
@@ -862,9 +870,8 @@ class PushBuilder:
             if opt.video_mode == "file" and not is_group:
                 notes.append("私聊不支持群文件，已自动改用视频发送")
             media.append(
-                Video.fromFileSystem(local_path)
-                if local_path
-                else Video.fromURL(video_url)
+                (self._local_video(local_path) if local_path else None)
+                or Video.fromURL(video_url)
             )
             plan.media_kind = "video"
         plan.media_count = 1
@@ -942,21 +949,21 @@ class PushBuilder:
         """把一个动图做成能放进「合并转发卡片」的 Video 段。
 
         ``Node.to_dict()`` 只把 **Image / Record** 转成 base64；视频段是原样输出
-        ``file`` 字段的，本地路径（``file:///...``）平台容器根本读不到。所以这里
-        先把动图下载到本地、再注册到 AstrBot 文件服务，换成 HTTP 地址让平台来拉；
-        没有文件服务时退回抖音 CDN 直链。
+        ``file`` 字段的，本地路径（``file:///...``）平台容器根本读不到。
+        所以先把动图下载到本地，再交给 :meth:`_local_video`：
+        有文件服务 → HTTP 地址；没有 → 内联 base64。
+        连下载都失败时才退回抖音 CDN 直链。
         """
         if not clip_url:
             return None
-        if self.file_service_ready():
-            try:
-                path = await self._localize(clip_url, max_bytes=0)
-                plan.local_paths.append(path)
-                url = await Video.fromFileSystem(path).register_to_file_service()
-                return Video(file=url)
-            except Exception as exc:
-                notes.append(f"动图注册文件服务失败（{exc}），改发直链")
-        return Video.fromURL(clip_url)
+        try:
+            path = await self._localize(clip_url, max_bytes=0)
+            plan.local_paths.append(path)
+            seg = self._local_video(path)
+            return seg if seg is not None else Video.fromURL(clip_url)
+        except DouyinError as exc:
+            notes.append(f"动图下载失败（{exc}），改发直链")
+            return Video.fromURL(clip_url)
 
     async def _localize(self, url: str, max_bytes: int) -> str:
         """带 Cookie 把视频下载到本地临时文件，返回路径。
@@ -1052,3 +1059,180 @@ class PushBuilder:
             if comp is not None:
                 fb.chain.append(comp)
         return fb
+
+
+    def _local_video(self, path: str) -> Any:
+        """把**本地**视频文件包成一个能发出去的消息段。三条路：
+
+        1. **有 `callback_api_base`** → ``Video.fromFileSystem``，AstrBot 会把它注册成
+           HTTP 地址交给平台去拉（省内存、省带宽、可重复请求）。
+        2. **没配置** → 同样调 ``Video.fromFileSystem``，此时 AstrBot 把 ``file:///...``
+           **原样透传**。裸机部署、平台与 AstrBot 同机时平台能直接读这个路径，零开销；
+           跨容器 / 跨机器则会失败——失败后由 ``_push_post`` 用 ``force_base64=True``
+           重建重试一次（见 :func:`chain_has_local_video`）。
+        3. **强制 base64**（重试路径）→ 内联 ``base64://``，平台自己解码。
+           超过 :data:`LOCAL_VIDEO_INLINE_MAX` 返回 ``None``，由调用方降级。
+        """
+        if self.file_service_ready() or not self._force_base64:
+            return Video.fromFileSystem(path)
+
+        try:
+            size = Path(path).stat().st_size
+        except OSError:
+            return None
+        if size > LOCAL_VIDEO_INLINE_MAX:
+            self._dbg(
+                f"视频 {size / MB:.1f}MB 超过 base64 内联上限 "
+                f"{LOCAL_VIDEO_INLINE_MAX // MB}MB，不内联"
+            )
+            return None
+        data = base64.b64encode(Path(path).read_bytes()).decode()
+        self._dbg(f"本地路径投递失败，改用内联 base64（{len(data) / 1024:.0f}KB）")
+        return Video(file=f"base64://{data}")
+
+
+# ----------------------------------------------------------------------
+# callback_api_base：检测、建议、本地路径失败判定
+# ----------------------------------------------------------------------
+
+
+def dashboard_port() -> int:
+    """读 AstrBot dashboard 的**容器内**端口（默认 6185）。"""
+    try:
+        from astrbot.core import astrbot_config
+
+        return int((astrbot_config.get("dashboard") or {}).get("port") or 6185)
+    except Exception:
+        return 6185
+
+
+def is_container() -> bool:
+    """是否跑在容器里（Docker 会在根目录留 ``/.dockerenv``）。"""
+    return Path("/.dockerenv").exists()
+
+
+def local_ipv4() -> list[str]:
+    """本机的 IPv4 列表（排除回环），用于给出候选值。"""
+    ips: set[str] = set()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip and not ip.startswith("127."):
+                ips.add(ip)
+    except Exception:
+        pass
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.settimeout(0.5)
+        probe.connect(("8.8.8.8", 80))
+        ip = probe.getsockname()[0]
+        if ip and not ip.startswith("127."):
+            ips.add(ip)
+        probe.close()
+    except Exception:
+        pass
+    return sorted(ips)
+
+
+def chain_has_local_video(chain) -> bool:
+    """消息链里是否存在指向**本地路径**的视频段（``file:///...``）。
+
+    用来判断「这次投递失败有没有可能是平台读不到本地文件」——只有这种情况才值得
+    用 base64 再重试一次。已经走 HTTP 地址或直链的视频不算。
+    """
+
+    def _walk(comp) -> bool:
+        if isinstance(comp, Video):
+            return str(getattr(comp, "file", "") or "").startswith("file:///")
+        if isinstance(comp, Nodes):
+            return any(_walk(c) for node in comp.nodes for c in node.content)
+        return False
+
+    try:
+        return any(_walk(c) for c in chain.chain)
+    except Exception:
+        return False
+
+
+def callback_base_advice() -> dict[str, Any]:
+    """未配置 ``callback_api_base`` 时，给出一份**覆盖所有部署形态**的说明。
+
+    为什么不能自动算一个值：该值取决于消息平台与 AstrBot 的相对位置，
+    同一台机器、同一局域网、跨容器、跨公网，四种情况要填的东西完全不同，
+    插件无从判断——猜错了反而会让本来能用的本地路径失效。
+    """
+    configured = ""
+    try:
+        from astrbot.core import astrbot_config
+
+        configured = str(astrbot_config.get("callback_api_base") or "").strip()
+    except Exception:
+        pass
+
+    port = dashboard_port()
+    host = socket.gethostname()
+    in_ctr = is_container()
+    ips = local_ipv4()
+
+    candidates: list[str] = []
+    if in_ctr:
+        candidates.append(f"http://{host}:{port}")
+    for ip in ips:
+        candidates.append(f"http://{ip}:{port}")
+
+    if in_ctr:
+        head = (
+            f"检测到 AstrBot 跑在**容器**里（容器标识 `{host}`）。"
+            "如果消息平台也在 Docker 里、且与 AstrBot 在同一个网络，"
+            f"填 `http://{host}:{port}` 即可（Docker DNS 能解析容器标识）。"
+        )
+    else:
+        head = (
+            "检测到 AstrBot 跑在**宿主机**上（非容器）。"
+            f"当前机器名 `{host}`，局域网地址 {'、'.join(ips) if ips else '未探测到'}。"
+        )
+
+    first = (
+        "未配置 callback_api_base —— 本地视频会**先按本地路径投递**，"
+        "失败后自动改用 **base64 内联**重试一次。"
+        if not configured
+        else f"已配置 callback_api_base = `{configured}`，本地视频走 HTTP 投递。"
+    )
+
+    lines = [
+        first,
+        "",
+        head,
+        "",
+        "是否需要配置，取决于消息平台（NapCat / LLOneBot 等）与 AstrBot 的相对位置：",
+        "  ① 裸机部署，平台与 AstrBot 在**同一台机器** → **不需要**配置，"
+        "平台能直接读本地文件路径。",
+        "  ② Docker 部署，平台在**另一个容器** → **建议配置**，"
+        f"填 `http://<AstrBot 容器标识>:{port}`（容器之间靠 Docker DNS 解析）。",
+        "  ③ 裸机部署，平台在**另一台机器** → **需要配置**，"
+        f"填 `http://<本机局域网 IP>:{port}`，并放行该端口的防火墙。",
+        "  ④ 平台在**公网**、AstrBot 在内网 → **需要配置**，填外部可访问的地址；"
+        "注意 `/api/file` 端点本身不做鉴权、只靠一次性 token 保护，"
+        "不要长期把它暴露在公网。",
+    ]
+    if candidates:
+        lines += ["", "按当前环境推导出的候选值："]
+        lines += [f"  {c}" for c in candidates]
+
+    lines += [
+        "",
+        "不配置的代价：base64 让消息体积膨胀约 33%，"
+        f"且**单条视频上限 {LOCAL_VIDEO_INLINE_MAX // MB}MB**，"
+        "超过会降级为直链发送。配置后走 HTTP，不受这两个限制。",
+    ]
+
+    return {
+        "configured": bool(configured),
+        "value": configured,
+        "is_container": in_ctr,
+        "hostname": host,
+        "port": port,
+        "candidates": candidates,
+        "inline_max_mb": LOCAL_VIDEO_INLINE_MAX // MB,
+        "text": "\n".join(lines),
+    }
